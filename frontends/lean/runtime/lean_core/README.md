@@ -20,6 +20,8 @@ cannot hold `unsafe` code. The steps of #4505 write it.
 - `sarray.vx`: Lean's `ByteArray` and `FloatArray`, as a `CowArray<u8>` and a `CowArray<f64>`.
   `get!` and `set!` out of range print nothing, as in Lean. `lean_hash_bytes` is Lean's hash of
   bytes.
+- `st.vx`: Lean's `ST.Ref` and `IO.Ref`, as a `LeanCell` in a `Shared`. `Ref.modify` takes the
+  value out and puts it back, so it does not copy an array that nothing else shares.
 - `panic.vx`: Lean's `panic!`. It prints the message to standard error and gives the default
   value. The program goes on.
 
