@@ -23,7 +23,8 @@ cannot hold `unsafe` code. The steps of #4505 write it.
 - `string.vx`: Lean's `String`, as `LeanStr`: UTF-8 bytes in a `CowArray<u8>` and the number of
   characters. A position counts bytes. At a position in the middle of a character, the functions
   on `String.Pos.Raw` give Lean's answers. A function that takes a proved position stops the
-  program when the position is invalid.
+  program when the position is invalid. `lean_string_of_nat` and `lean_string_of_int` replace
+  `Nat.repr` and `Int.repr`, which Lean writes with `List Char`.
 - `st.vx`: Lean's `ST.Ref` and `IO.Ref`, as a `LeanCell` in a `Shared`. `Ref.modify` takes the
   value out and puts it back, so it does not copy an array that nothing else shares.
 - `panic.vx`: Lean's `panic!`. It prints the message to standard error and gives the default

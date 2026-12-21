@@ -79,7 +79,10 @@ unsafe def translateFile (file : System.FilePath) : IO Vxlc.IR.Module := do
   initSearchPath (← findOwnSysroot)
   enableInitializersExecution
   let input ← IO.FS.readFile file
-  let some env ← Elab.runFrontend input {} file.toString `Main
+  -- Lean names the module after the path of the file from the current directory, and a
+  -- `panic!` message holds that name. Outside the current directory, the module is `Main`.
+  let module ← try moduleNameOfFileName file none catch _ => pure `Main
+  let some env ← Elab.runFrontend input {} file.toString module
     | throw <| IO.userError s!"vxlc: Lean found errors in {file}"
   let ctx : Core.Context := { fileName := file.toString, fileMap := default }
   let act : CoreM Vxlc.IR.Module := do

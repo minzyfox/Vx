@@ -121,7 +121,8 @@ def build_vx(test, work, found, vxc, level):
     args += [f"-O{level}", "-o", str(program)]
     if vxc:
         args += ["--vxc", str(vxc)]
-    step("vxlc", args)
+    # In the directory where Lean builds the test, so that both name its module the same.
+    step("vxlc", args, cwd=FRONTEND)
     return program
 
 

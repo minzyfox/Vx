@@ -78,6 +78,7 @@ def module : Except String Module := do
   let pointLit := Expr.structLit point [(x, lit one), (y, .lit (.f64 0x3FF0000000000000))]
   let exprs : List Expr := [
     lit one, lit i64Min, .lit (.int minus5), .lit (.f32 0x3F800000), .lit (.bool false),
+    .lit (.str (← text "braces {} quote \" slash \\ tab \t\r\n é")),
     .unary .neg (.var x), .unary .not (.lit (.bool true)),
     .cast (.var x) (.float .f32),
     .call v [lit one, .var x],
@@ -168,6 +169,7 @@ private def walkLit (l : Lit) : Walk Unit := do
   | .f32 _ => pure ()
   | .f64 _ => pure ()
   | .bool _ => pure ()
+  | .str _ => pure ()
 
 private partial def walkTy (ty : Ty) : Walk Unit := do
   note "Ty" ty.ctorIdx

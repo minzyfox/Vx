@@ -23,6 +23,7 @@ import core::clone;
 import core::option;
 import core::result;
 import lean_core::array;
+import lean_core::int;
 import lean_core::nat;
 import lean_core::panic;
 import lean_core::sarray;
@@ -199,6 +200,16 @@ pub fn lean_str_to_string(s : &LeanStr) -> String {
       panic("LeanStr: the bytes are not valid UTF-8. This is a bug in lean_core.");
     }
   }
+}
+
+/// `Nat.repr`: the decimal text of `n`. Lean writes it in Lean, with a `List Char`.
+pub fn lean_string_of_nat(n : &Nat) -> LeanStr {
+  return lean_str_of_string(&nat_repr(n));
+}
+
+/// `Int.repr`: the decimal text of `n`, with `-` before a negative value.
+pub fn lean_string_of_int(n : &Int) -> LeanStr {
+  return lean_str_of_string(&int_repr(n));
 }
 
 /// Lean's `panic!` with its message: print `msg` and give `default`.

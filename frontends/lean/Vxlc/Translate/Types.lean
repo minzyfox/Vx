@@ -16,13 +16,16 @@ made every type concrete, so a type such as `List UInt64` has no variable.
 - `Float` and `Float32` are `f64` and `f32`. `Bool` is `bool`.
 - `Nat` and `Int` are `Nat` and `Int` of `lean_core`. A copy of a large value shares its digits,
   so these types implement `Clone`, not `Copy`. vxlc clones such a value at each use.
+- `Array α`, `ByteArray` and `FloatArray` are `CowArray<T>`, `CowArray<u8>` and `CowArray<f64>`
+  of `lean_core`, and `String` is `LeanStr`. A clone shares the buffer.
 - A structure or an inductive type becomes a struct (one constructor) or an enum (several), one
   for each list of type arguments: `List UInt64` and `List Nat` are two enums.
 - A recursive type, such as `List` or a tree, is an enum. Each constructor with a field that can
   hold the type again holds its fields in a struct inside a `Shared` of `lean_trusted`, so that
   the enum has a finite size. Another constructor, such as `List.nil`, allocates nothing.
-- A type implements `Copy` when all its fields do. Otherwise vxlc generates its `Clone`, and
-  clones a value at each use. A clone of a `Shared` shares the value.
+- A type implements `Copy` when all its fields do. vxlc generates its `Clone` too, which an array
+  of the type needs. A type that is not `Copy` is cloned at each use. A clone of a `Shared` shares
+  the value.
 - A proof, a type, `Unit` and the IO world have no data at run time. They have no Vx type.
 -/
 import Vxlc.Translate.Basic
@@ -55,10 +58,18 @@ def runtimeType? (n : Name) : Option (String × String) :=
   | ``Int => some ("int", "Int")
   | _ => none
 
-/-- True for `Nat` and `Int`. A type that vxlc declares starts with `l_`, so it never has one of
-these names. -/
+/-- The Lean types that `lean_core` holds in a buffer, with the module of each. -/
+def bufferTypeModule? (n : Name) : Option String :=
+  match n with
+  | ``Array => some "array"
+  | ``ByteArray | ``FloatArray => some "sarray"
+  | ``String => some "string"
+  | _ => none
+
+/-- True for `Nat`, `Int` and `LeanStr`. A type that vxlc declares starts with `l_`, so it never
+has one of these names. -/
 def isShared : Ty → Bool
-  | .named n [] => n.name == "Nat" || n.name == "Int"
+  | .named n [] => n.name == "Nat" || n.name == "Int" || n.name == "LeanStr"
   | _ => false
 
 /-- True when a copy of a value of type `ty` needs `clone()`. -/
@@ -97,7 +108,8 @@ def ctorFieldTypes (ctor : ConstructorVal) (args : Array Expr) : CoreM (Array Ex
 support, such as `UInt64` or `Nat`. -/
 def inductiveOf? (t : Expr) : CoreM (Option (InductiveVal × Array Expr)) := do
   let .const n _ := t.getAppFn | return none
-  if (builtinType? n).isSome || (runtimeType? n).isSome then return none
+  if (builtinType? n).isSome || (runtimeType? n).isSome || (bufferTypeModule? n).isSome then
+    return none
   let some (.inductInfo info) := (← getEnv).find? n | return none
   return some (info, t.getAppArgs)
 
@@ -137,9 +149,29 @@ partial def typeText (t : Expr) : String :=
 
 mutual
 
+/-- The `lean_core` type of a buffer type, such as `CowArray<u64>` for `Array UInt64`, or `none`
+for another type. -/
+partial def bufferType? (fn : Name) (t : Expr) : TransM (Option Ty) := do
+  let .const n _ := t.getAppFn | return none
+  let some module := bufferTypeModule? n | return none
+  useRuntime "array"
+  useRuntime module
+  let cowArray ← ident "CowArray"
+  match n, t.getAppArgs with
+  | ``Array, #[elem] =>
+    let some e ← lowerType fn elem
+      | fail fn s!"it uses the type {t}, whose elements have no data at run time. Such arrays \
+          come later."
+    return some (.named cowArray [e])
+  | ``ByteArray, #[] => return some (.named cowArray [.int .u8])
+  | ``FloatArray, #[] => return some (.named cowArray [.float .f64])
+  | ``String, #[] => return some (.named (← ident "LeanStr") [])
+  | _, _ => fail fn s!"it uses the type {t}, which vxlc cannot translate yet."
+
 /-- The Vx type of the Lean type `t`, or `none` when a value of `t` has no data at run time.
 `fn` is the Lean function that needs the type, for the error message. -/
 partial def lowerType (fn : Name) (t : Expr) : TransM (Option Ty) := do
+  if let some ty ← bufferType? fn t then return some ty
   match t with
   | .const n _ =>
     if n == dynValName then
@@ -234,8 +266,8 @@ partial def declareType (fn : Name) (t : Expr) : TransM Ty := do
         | none => (c.variant, c.fields.toList.filterMap id)
       Item.enum { name, variants }
   addItem (0, name.name) item
-  if clone then declareClone decl
-  else addItem (0, name.name ++ " copy") (.implCopy name)
+  if !clone then addItem (0, name.name ++ " copy") (.implCopy name)
+  declareClone decl
   return .named name []
 
 /-- `impl Clone` for the type `decl`, and its helper function `clone_<name>`. A field that is

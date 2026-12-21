@@ -35,8 +35,20 @@ def printIntLit (l : IntLit) : String :=
   else
     s!"(-{-l.value}{suffix})"
 
+/-- Text inside a Vx string literal that is not a format string. -/
+def escapeLiteral (t : Text) : String :=
+  t.value.foldl (init := "") fun acc c =>
+    acc ++ match c with
+      | '\n' => "\\n"
+      | '\t' => "\\t"
+      | '\r' => "\\r"
+      | '"' => "\\\""
+      | '\\' => "\\\\"
+      | c => c.toString
+
 def printLit : Lit → String
   | .int l => printIntLit l
+  | .str t => s!"\"{escapeLiteral t}\""
   | .f32 bits => s!"f32::from_bits({bits.toNat}u32)"
   | .f64 bits => s!"f64::from_bits({bits.toNat}u64)"
   | .bool b => if b then "true" else "false"

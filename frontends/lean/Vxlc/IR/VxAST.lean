@@ -93,6 +93,23 @@ inductive FloatTy where
   | f32 | f64
   deriving BEq, Repr
 
+/-- Text in a `print!` or in a string literal. Vx strings know the escapes `\n`, `\t`, `\r`,
+`\"` and `\\` only, so `Text.ofString?` refuses any other control character. -/
+structure Text where
+  private mk ::
+  value : String
+  deriving BEq, Repr
+
+namespace Text
+
+private def printable (c : Char) : Bool := c.toNat ≥ 0x20 || c == '\n' || c == '\t' || c == '\r'
+
+/-- The text `s`, or `none` when a Vx string cannot hold it. -/
+def ofString? (s : String) : Option Text :=
+  if s.toList.all printable && s.toList.all (· != '\x7f') then some ⟨s⟩ else none
+
+end Text
+
 /-- A value that is known while compiling. A float is given by its bits, so that the printed Vx
 gives exactly the same value. -/
 inductive Lit where
@@ -100,6 +117,9 @@ inductive Lit where
   | f32 (bits : UInt32)
   | f64 (bits : UInt64)
   | bool (value : Bool)
+  /-- `"text"`: a C string, such as the argument of `String::from_literal`. It cannot hold a NUL
+  byte. -/
+  | str (text : Text)
   deriving BEq, Repr
 
 /-- The elements of a tuple. A Vx tuple has 2 to 6 elements, so there is one constructor for
@@ -194,22 +214,6 @@ inductive Place where
   | deref (target : Place)
   deriving BEq, Repr
 
-/-- Text in a `print!`. Vx strings know the escapes `\n`, `\t`, `\r`, `\"` and `\\` only, so
-`Text.ofString?` refuses any other control character. -/
-structure Text where
-  private mk ::
-  value : String
-  deriving BEq, Repr
-
-namespace Text
-
-private def printable (c : Char) : Bool := c.toNat ≥ 0x20 || c == '\n' || c == '\t' || c == '\r'
-
-/-- The text `s`, or `none` when a Vx string cannot hold it. -/
-def ofString? (s : String) : Option Text :=
-  if s.toList.all printable && s.toList.all (· != '\x7f') then some ⟨s⟩ else none
-
-end Text
 
 /-- A part of what a `print!` writes: text, or the value of an expression. -/
 inductive FmtPart where

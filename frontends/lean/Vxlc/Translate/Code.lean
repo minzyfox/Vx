@@ -27,8 +27,10 @@ Translates the body of one Lean function, in Lean's compiled form, into Vx state
 - A `Nat` or an `Int` that the code uses as a value is cloned, because the code may use the
   variable again. A function of `lean_core` takes it by reference instead.
 - A function that Lean writes in C becomes a call of its `lean_core` function, from
-  `Extern/InitTable.lean`.
-- In `main`, each `IO.println` of a number, a `Bool`, a `Nat` or an `Int` becomes `println!`. Of
+  `Extern/InitTable.lean`. So does a Lean function that `lean_core` replaces, such as `Nat.repr`.
+- A string literal becomes a `LeanStr` made from a Vx string literal.
+- In `main`, each `IO.println` of a number, a `Bool`, a `Nat`, an `Int` or a `String` becomes
+  `println!`. Of
   the result of an IO action, vxlc keeps the branch where the action succeeded: `println!` cannot
   fail.
 -/
@@ -157,6 +159,25 @@ private partial def natLit (n : Nat) : FnM VxExpr := do
     [.ref false (← natLit (n / 2 ^ 64)), .ref false (← ofU64 64)]
   return .call (← ident "lean_nat_lor") [.ref false shifted, .ref false (← ofU64 (n % 2 ^ 64))]
 
+/-- A Lean string literal. Text that a Vx literal can hold becomes
+`lean_str_of_string(&String::from_literal("..."))`. A C string ends at its first NUL byte, so
+other text is built one character at a time with `lean_string_push`. -/
+private def strLit (text : String) : FnM VxExpr := do
+  useRuntime "string"
+  let ofLiteral (t : Text) : FnM VxExpr := do
+    let lit := Vxlc.IR.Expr.assocCall (.named (← ident "String") []) (← ident "from_literal")
+      [.lit (.str t)]
+    return .call (← ident "lean_str_of_string") [.ref false lit]
+  if let some t := Text.ofString? text then
+    if !text.contains '\x00' then return ← ofLiteral t
+  let some empty := Text.ofString? ""
+    | throwError "vxlc: a Vx string cannot hold the empty text. This is a bug in vxlc."
+  let push ← ident "lean_string_push"
+  let mut out ← ofLiteral empty
+  for c in text.toList do
+    out := .call push [out, .lit (.int (← litOf .u32 c.toNat))]
+  return out
+
 /-- The Vx value of a variable that must hold data at run time. -/
 private def rtExpr (v : Val) : FnM VxExpr := do
   match v with
@@ -256,30 +277,38 @@ private def resultTypeOf (t : Expr) : Nat → Expr
     | .forallE _ _ b _ => resultTypeOf b n
     | _ => t
 
-/-- A call of the `lean_core` function for `callee`, which Lean writes in C. `resultTy` is the
-Lean type of the result. -/
-private def externCall (callee : Name) (params : Array (Param .pure)) (resultTy : Expr)
-    (args : Array (Arg .pure)) : FnM Val := do
+/-- True when a parameter of type `t` of the C function `callee` holds data at run time. A C
+function can have type parameters, so a parameter can be `lcAny`, or an `Array lcAny`. -/
+private def externParamHasData (callee : Name) (t : Expr) : FnM Bool := do
+  let t := t.consumeMData
+  if t.isConstOf ``lcAny then return true
+  if let .const n _ := t.getAppFn then
+    if (bufferTypeModule? n).isSome then return true
+  return (← lowerType callee t).isSome
+
+/-- A call of the `lean_core` function of `row` in place of `callee`. `resultTy` is the Lean type
+of the result. -/
+private def rowCall (callee : Name) (row : Vxlc.Extern.Row) (params : Array (Param .pure))
+    (resultTy : Expr) (args : Array (Arg .pure)) : FnM Val := do
   let fn := (← get).fn
-  let some cName := getExternNameFor (← getEnv) `c callee
-    | fnFail s!"it calls {callee}, which Lean implements in C without a C name."
-  let some row := Vxlc.Extern.find? cName
-    | fnFail s!"it calls {callee}, which Lean implements in C as {cName}. \
-        vxlc has no Vx function for {cName} yet."
+  let cName := row.cName
   if args.size != params.size then
     fnFail s!"it calls {callee} with {args.size} arguments, but {callee} takes {params.size}. \
       Partial application comes later."
   let mut vals := #[]
   for (p, a) in params.zip args do
-    if (← lowerType callee p.type).isSome then vals := vals.push (← argVal a)
+    if ← externParamHasData callee p.type then vals := vals.push (← argVal a)
   if vals.size != row.params.length then
     throwError s!"vxlc: {callee} takes {vals.size} values, but the row of {cName} has \
       {row.params.length}. This is a bug in vxlc."
   let mut out := #[]
   for (kind, v) in row.params.zip vals.toList do
+    if kind == .own then
+      out := out.push (← ownedExpr v)
+      continue
     let e ← rtExpr v
     out := out.push <| match kind, v with
-      | .nat, _ | .int, _ => Vxlc.IR.Expr.ref false e
+      | .nat, _ | .int, _ | .ref, _ => Vxlc.IR.Expr.ref false e
       | .num t, .rt _ ty _ => if ty == .int t then e else .cast e (.int t)
       | _, _ => e
   useRuntime row.module
@@ -289,6 +318,17 @@ private def externCall (callee : Name) (params : Array (Param .pure)) (resultTy 
   match row.result with
   | .num t => return .rt (if ty == .int t then call else .cast call ty) ty
   | _ => return .rt call ty
+
+/-- A call of the `lean_core` function for `callee`, which Lean writes in C. `resultTy` is the
+Lean type of the result. -/
+private def externCall (callee : Name) (params : Array (Param .pure)) (resultTy : Expr)
+    (args : Array (Arg .pure)) : FnM Val := do
+  let some cName := getExternNameFor (← getEnv) `c callee
+    | fnFail s!"it calls {callee}, which Lean implements in C without a C name."
+  let some row := Vxlc.Extern.find? cName
+    | fnFail s!"it calls {callee}, which Lean implements in C as {cName}. \
+        vxlc has no Vx function for {cName} yet."
+  rowCall callee row params resultTy args
 
 /-- True when `t` names no type that vxlc does not know: no `lcAny` and no `◾`. -/
 private def isConcrete (t : Expr) : Bool :=
@@ -314,7 +354,9 @@ private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
   | .lit (.uint32 n) => return .rt (.lit (.int (← litOf .u32 n.toNat))) (.int .u32)
   | .lit (.uint64 n) => return .rt (.lit (.int (← litOf .u64 n.toNat))) (.int .u64)
   | .lit (.usize n) => return .rt (.lit (.int (← litOf .u64 n.toNat))) (.int .u64)
-  | .lit (.str _) => fnFail "it uses a String. Strings come later."
+  | .lit (.str text) =>
+    let some vty ← lowerType fn ty | unreachable!
+    return .rt (← strLit text) vty
   | .erased => return .erased
   -- Lean's pass `structProjCases` turns each projection into a `cases` before it saves the mono
   -- code.
@@ -341,8 +383,14 @@ private def letValue (v : LetValue .pure) (ty : Expr) : FnM Val := do
     -- Before the constructors: Lean writes some of them in C, such as `Int.ofNat`.
     let callee? ← getDecl? n
     if let some callee := callee? then
+      -- A Lean function that `lean_core` replaces, as an `implemented_by` target does.
+      if let some row := Vxlc.Extern.findReplaced? n then
+        return ← rowCall n row callee.params (resultTypeOf callee.type callee.params.size) args
       if let .extern .. := callee.value then
-        return ← externCall n callee.params (resultTypeOf callee.type callee.params.size) args
+        -- A C function with type parameters returns `lcAny`. The `let` has the concrete type.
+        let retLean := resultTypeOf callee.type callee.params.size
+        let retLean := if isConcrete retLean then retLean else ty
+        return ← externCall n callee.params retLean args
     if let some (.ctorInfo info) := (← getEnv).find? n then
       return ← ctorValue n info ty args
     let some callee := callee?
@@ -382,6 +430,9 @@ private def printStmt (t : Name) (v : Val) : FnM Stmt := do
     | ``Int => do
       useRuntime "int"
       pure (Vxlc.IR.Expr.call (← ident "int_repr") [.ref false e])
+    | ``String => do
+      useRuntime "string"
+      pure (Vxlc.IR.Expr.call (← ident "lean_str_to_string") [.ref false e])
     | _ =>
       match intFamilies.find? (·.lean == t) with
       | some { signed := some s, .. } => pure (Vxlc.IR.Expr.cast e (.int s))
