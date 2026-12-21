@@ -1,0 +1,26 @@
+//===- string_get_at_a_wrong_proved_position_stops_the_program.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `lean_string_utf8_get_fast` takes a position that Lean proved to be the start of a character.
+// A proof can come from `sorry`, so the function still checks the position. Byte 2 of "aé" is in
+// the middle of `é`, so the program stops. `lean_string_utf8_get` gives `'A'` there instead.
+import lean_core::nat;
+import lean_core::string;
+import std::string;
+
+fn main() -> i32 {
+  let s = lean_str_of_string(&String::from_literal("aéb"));
+  println!("get {}", lean_string_utf8_get(&s, &lean_uint64_to_nat(2u64)));
+  println!("get_fast {}", lean_string_utf8_get_fast(&s, &lean_uint64_to_nat(1u64)));
+  println!("get_fast {}", lean_string_utf8_get_fast(&s, &lean_uint64_to_nat(2u64)));
+  return 0;
+}
+
+// EXPECT: get 65
+// EXPECT: get_fast 233
+// EXIT: -6
+// STDERR: panic: LeanStr: a position that Lean proved valid is not the start of a character

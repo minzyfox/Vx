@@ -1,0 +1,195 @@
+//===- string_matches_lean.vx - Vx Lean frontend ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The functions of lean_core/string.vx. string_matches_lean.lean prints the same lines with
+// Lean's own `String`, and the runner compares the two outputs.
+//
+// `s` has characters of 1, 2, 3 and 4 bytes: "aé€😀中文" has 6 characters and 16 bytes. A line
+// such as `get` tries every byte position from 0 to 17, so it has positions in the middle of a
+// character and past the end. A character prints as its number.
+import lean_core::array;
+import lean_core::nat;
+import lean_core::sarray;
+import lean_core::string;
+import std::string;
+import std::vec;
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn big() -> Nat {
+  return nat_of_decimal(&String::from_literal("1180591620717411303424"));
+}
+
+fn lit(text : &String) -> LeanStr {
+  return lean_str_of_string(text);
+}
+
+fn text(s : &LeanStr) -> String {
+  return lean_str_to_string(s);
+}
+
+/// The text of a list, as Lean prints it: `[1, 2, 3]`.
+fn list(items : &Vec<String>) -> String {
+  let mut out = String::from_literal("[");
+  for i in 0..items.len() {
+    if i > 0 {
+      out.push_str(&String::from_literal(", "));
+    }
+    out.push_str(items.get_ref(i));
+  }
+  out.push_str(&String::from_literal("]"));
+  return out;
+}
+
+fn bool_text(b : bool) -> String {
+  if b {
+    return String::from_literal("true");
+  }
+  return String::from_literal("false");
+}
+
+fn bytes_of(values : Vec<u8>) -> CowArray<u8> {
+  return CowArray<u8>::from_vec(values);
+}
+
+fn main() -> i32 {
+  let s = lit(&String::from_literal("aé€😀中文"));
+  println!("{} length {} bytes {}", text(&s), nat_repr(&lean_string_length(&s)), nat_repr(&lean_string_utf8_byte_size(&s)));
+
+  let mut gets = Vec<String>::new();
+  let mut nexts = Vec<String>::new();
+  let mut valids = Vec<String>::new();
+  for p in 0..18 {
+    gets.push(lean_string_utf8_get(&s, &n(p as u64)).to_string());
+    nexts.push(nat_repr(&lean_string_utf8_next(&s, &n(p as u64))));
+    valids.push(bool_text(lean_string_is_valid_pos(&s, &n(p as u64))));
+  }
+  let mut prevs = Vec<String>::new();
+  for p in 0..19 {
+    prevs.push(nat_repr(&lean_string_utf8_prev(&s, &n(p as u64))));
+  }
+  let mut ends = Vec<String>::new();
+  for p in 15..18 {
+    ends.push(bool_text(lean_string_utf8_at_end(&s, &n(p as u64))));
+  }
+  println!("get {}", list(&gets));
+  println!("next {}", list(&nexts));
+  println!("prev {}", list(&prevs));
+  println!("atEnd {} {}", list(&ends), lean_string_utf8_at_end(&s, &big()));
+  println!("valid {}", list(&valids));
+
+  println!("set {} {} {} {} {} {}", text(&lean_string_utf8_set(s.clone(), &n(0u64), 98u32)), text(&lean_string_utf8_set(s.clone(), &n(1u64), 90u32)), text(&lean_string_utf8_set(s.clone(), &n(3u64), 128570u32)), text(&lean_string_utf8_set(s.clone(), &n(2u64), 90u32)), text(&lean_string_utf8_set(s.clone(), &n(16u64), 90u32)), text(&s));
+  println!("extract [{}] [{}] [{}] [{}]", text(&lean_string_utf8_extract(&s, &n(1u64), &n(7u64))), text(&lean_string_utf8_extract(&s, &n(2u64), &n(7u64))), text(&lean_string_utf8_extract(&s, &n(1u64), &n(8u64))), text(&lean_string_utf8_extract(&s, &n(7u64), &n(1u64))));
+  println!("extract [{}] [{}] [{}] [{}]", text(&lean_string_utf8_extract(&s, &n(0u64), &n(99u64))), text(&lean_string_utf8_extract(&s, &n(10u64), &n(16u64))), text(&lean_string_utf8_extract(&s, &n(16u64), &n(17u64))), text(&lean_string_utf8_extract(&s, &n(3u64), &n(3u64))));
+
+  let empty = lit(&String::new());
+  println!("push {} {} {} {}", text(&lean_string_push(s.clone(), 33u32)), text(&lean_string_push(empty.clone(), 20013u32)), nat_repr(&lean_string_length(&lean_string_push(s.clone(), 128512u32))), text(&s));
+  let top = lean_string_push(empty.clone(), 1114111u32);
+  println!("top {} {}", lean_string_utf8_get(&top, &n(0u64)), nat_repr(&lean_string_utf8_byte_size(&top)));
+  let ab = lit(&String::from_literal("ab"));
+  println!("append {} {} {} {} {}", text(&lean_string_append(s.clone(), &ab)), text(&lean_string_append(empty.clone(), &s)), text(&lean_string_append(s.clone(), &empty)), nat_repr(&lean_string_length(&lean_string_append(s.clone(), &s))), text(&s));
+
+  let ae = lit(&String::from_literal("aé"));
+  let ac = lit(&String::from_literal("ac"));
+  let a = lit(&String::from_literal("a"));
+  let e_acute = lit(&String::from_literal("é"));
+  let z = lit(&String::from_literal("z"));
+  println!("eq {} {} {} {}", lean_string_dec_eq(&s, &s), lean_string_dec_eq(&s, &ae), lean_string_dec_eq(&empty, &empty), lean_string_dec_eq(&ab, &ac));
+  println!("lt {} {} {} {} {} {}", lean_string_dec_lt(&ab, &ac), lean_string_dec_lt(&ab, &a), lean_string_dec_lt(&a, &ab), lean_string_dec_lt(&e_acute, &z), lean_string_dec_lt(&z, &e_acute), lean_string_dec_lt(&empty, &empty));
+  let longer = lit(&String::from_literal("a longer text of more than 16 bytes"));
+  println!("hash {} {} {} {}", lean_string_hash(&empty), lean_string_hash(&a), lean_string_hash(&s), lean_string_hash(&longer));
+  println!("usize {} {} {}", text(&lean_string_of_usize(0u64)), text(&lean_string_of_usize(1234567u64)), text(&lean_string_of_usize(18446744073709551615u64)));
+
+  let utf8 = lean_string_to_utf8(&s);
+  let mut shown = Vec<String>::new();
+  for i in 0..(utf8.len() as i32) {
+    shown.push(lean_byte_array_uget(&utf8, i as u64).to_string());
+  }
+  let mut no_bytes = Vec<String>::new();
+  println!("bytes #{} #{}", list(&shown), list(&no_bytes));
+
+  let mut cases = Vec<Vec<u8>>::new();
+  cases.push(Vec<u8>::new());
+  let mut c = Vec<u8>::new();
+  c.push(65u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(195u8);
+  c.push(169u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(192u8);
+  c.push(128u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(195u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(128u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(237u8);
+  c.push(159u8);
+  c.push(191u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(237u8);
+  c.push(160u8);
+  c.push(128u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(224u8);
+  c.push(159u8);
+  c.push(191u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(240u8);
+  c.push(159u8);
+  c.push(152u8);
+  c.push(128u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(244u8);
+  c.push(143u8);
+  c.push(191u8);
+  c.push(191u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(244u8);
+  c.push(144u8);
+  c.push(128u8);
+  c.push(128u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(240u8);
+  c.push(143u8);
+  c.push(191u8);
+  c.push(191u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(245u8);
+  c.push(128u8);
+  c.push(128u8);
+  c.push(128u8);
+  cases.push(c);
+  let mut c = Vec<u8>::new();
+  c.push(255u8);
+  cases.push(c);
+  let mut results = Vec<String>::new();
+  for i in 0..cases.len() {
+    let mut copy = Vec<u8>::new();
+    let case = cases.get_ref(i);
+    for k in 0..case.len() {
+      copy.push(case[k]);
+    }
+    results.push(bool_text(lean_string_validate_utf8(&bytes_of(copy))));
+  }
+  println!("validate {}", list(&results));
+  return 0;
+}

@@ -1,0 +1,550 @@
+//===- string.vx - Vx Lean frontend -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `String`: `LeanStr`, the UTF-8 bytes of the text in a `CowArray<u8>`, and the number of
+// characters. A change copies the bytes only when another string or `ByteArray` shares them.
+//
+// - A Lean `Char` is a `u32`: a Unicode scalar value.
+// - A position (`String.Pos.Raw`) counts bytes, not characters, and is a `&Nat`. A position is
+//   valid when it is the first byte of a character, or the end of the string.
+// - The functions on `Pos.Raw` follow Lean's definitions at an invalid position. `get` gives the
+//   default character `'A'`, `next` adds 1, `set` changes nothing, and `extract` gives `""` when
+//   its start is invalid, and goes to the end of the string when its end is invalid.
+// - A function whose name ends in `_fast` takes a position that Lean proved valid. It still checks
+//   the position, and an invalid one stops the program.
+// - `String.toList`, `String.ofList` and the functions of `String.Internal` that Lean uses to
+//   build `Init` come later. They need Lean's `List`, or closures.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::option;
+import core::result;
+import lean_core::array;
+import lean_core::nat;
+import lean_core::panic;
+import lean_core::sarray;
+import std::string;
+import std::vec;
+
+pub struct LeanStr {
+  bytes : CowArray<u8>,
+  // The number of characters.
+  length : u64,
+}
+
+impl Clone for LeanStr {
+  /// Another string that shares the bytes.
+  fn clone(self : &LeanStr) -> LeanStr {
+    return LeanStr {
+      bytes : self.bytes.clone_ref(), length : self.length
+    };
+  }
+}
+
+impl LeanStr {
+  /// The number of bytes.
+  pub fn size(self : &LeanStr) -> u64 {
+    return self.bytes.len();
+  }
+
+  /// The UTF-8 bytes.
+  pub fn bytes(self : &LeanStr) -> &CowArray<u8> {
+    return &self.bytes;
+  }
+
+  /// The byte at `i`. An index out of range stops the program.
+  pub fn byte(self : &LeanStr, i : u64) -> u8 {
+    return *self.bytes.get_ref(i);
+  }
+
+  fn into_parts(self : LeanStr) -> (CowArray<u8>, u64) {
+    return (self.bytes, self.length);
+  }
+}
+
+/// Lean's default character, which `get` gives at an invalid position.
+const STR_DEFAULT_CHAR : u32 = 65u32;
+
+/// Whether `b` starts a character: it is not a continuation byte `0b10xxxxxx`.
+fn str_is_first_byte(b : u8) -> bool {
+  return (b & 192u8) != 128u8;
+}
+
+/// The number of bytes of the character `c` in UTF-8.
+fn str_char_size(c : u32) -> u64 {
+  if c < 128u32 {
+    return 1u64;
+  }
+  if c < 2048u32 {
+    return 2u64;
+  }
+  if c < 65536u32 {
+    return 3u64;
+  }
+  return 4u64;
+}
+
+/// Add the UTF-8 bytes of `c` to `out`.
+fn str_push_char(out : &mut Vec<u8>, c : u32) -> void {
+  if c < 128u32 {
+    out.push(c as u8);
+  } else if c < 2048u32 {
+    out.push((192u32 | (c >> 6u32)) as u8);
+    out.push((128u32 | (c & 63u32)) as u8);
+  } else if c < 65536u32 {
+    out.push((224u32 | (c >> 12u32)) as u8);
+    out.push((128u32 | ((c >> 6u32) & 63u32)) as u8);
+    out.push((128u32 | (c & 63u32)) as u8);
+  } else {
+    out.push((240u32 | (c >> 18u32)) as u8);
+    out.push((128u32 | ((c >> 12u32) & 63u32)) as u8);
+    out.push((128u32 | ((c >> 6u32) & 63u32)) as u8);
+    out.push((128u32 | (c & 63u32)) as u8);
+  }
+}
+
+/// The character that starts at byte `p`. The bytes are valid UTF-8, and `p` is the first byte of
+/// a character.
+fn str_decode(s : &LeanStr, p : u64) -> u32 {
+  let b0 = s.byte(p) as u32;
+  if b0 < 128u32 {
+    return b0;
+  }
+  if b0 < 224u32 {
+    return ((b0 & 31u32) << 6u32) | ((s.byte(p + 1u64) as u32) & 63u32);
+  }
+  if b0 < 240u32 {
+    return ((b0 & 15u32) << 12u32) | (((s.byte(p + 1u64) as u32) & 63u32) << 6u32) | ((s.byte(p + 2u64) as u32) & 63u32);
+  }
+  return ((b0 & 7u32) << 18u32) | (((s.byte(p + 1u64) as u32) & 63u32) << 12u32) | (((s.byte(p + 2u64) as u32) & 63u32) << 6u32) | ((s.byte(p + 3u64) as u32) & 63u32);
+}
+
+/// The value of a position, or `None` when it does not fit in a `u64`. Such a position is past the
+/// end of every string.
+fn str_pos(p : &Nat) -> Option<u64> {
+  return array_index(p);
+}
+
+/// Whether `p` is the first byte of a character, and not the end of the string.
+fn str_starts_char(s : &LeanStr, p : u64) -> bool {
+  return p < s.size() && str_is_first_byte(s.byte(p));
+}
+
+/// The value of a position that Lean proved valid. An invalid one stops the program.
+fn str_proved_pos(s : &LeanStr, p : &Nat) -> u64 {
+  match str_pos(p) {
+    Option<u64>::Some(v) => {
+      if v == s.size() || str_starts_char(s, v) {
+        return v;
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  panic("LeanStr: a position that Lean proved valid is not the start of a character");
+}
+
+/// The number of characters in valid UTF-8 bytes.
+fn str_count_chars(bytes : &CowArray<u8>) -> u64 {
+  let mut n : u64 = 0u64;
+  let mut i : u64 = 0u64;
+  while i < bytes.len() {
+    if str_is_first_byte(*bytes.get_ref(i)) {
+      n = n + 1u64;
+    }
+    i = i + 1u64;
+  }
+  return n;
+}
+
+/// The string of the bytes `bytes[from, to)`, which are valid UTF-8.
+fn str_of_range(s : &LeanStr, from : u64, to : u64) -> LeanStr {
+  let mut out = Vec<u8>::new();
+  let mut i = from;
+  while i < to {
+    out.push(s.byte(i));
+    i = i + 1u64;
+  }
+  let bytes = CowArray<u8>::from_vec(out);
+  let length = str_count_chars(&bytes);
+  return LeanStr {
+    bytes : bytes, length : length
+  };
+}
+
+/// The string of a Vx `String`, such as a literal.
+pub fn lean_str_of_string(s : &String) -> LeanStr {
+  let bytes = CowArray<u8>::from_vec(s.to_bytes());
+  let length = str_count_chars(&bytes);
+  return LeanStr {
+    bytes : bytes, length : length
+  };
+}
+
+/// The Vx `String` of a Lean string, for example to print it.
+pub fn lean_str_to_string(s : &LeanStr) -> String {
+  let mut out = Vec<u8>::with_capacity(s.size() as i32);
+  let mut i : u64 = 0u64;
+  while i < s.size() {
+    out.push(s.byte(i));
+    i = i + 1u64;
+  }
+  match String::from_utf8(&out) {
+    Result<String, Utf8Error>::Ok(text) => {
+      return text;
+    },
+    Result<String, Utf8Error>::Err(_) => {
+      panic("LeanStr: the bytes are not valid UTF-8. This is a bug in lean_core.");
+    }
+  }
+}
+
+/// Lean's `panic!` with its message: print `msg` and give `default`.
+pub fn lean_panic_fn<T>(default : T, msg : &LeanStr) -> T {
+  return lean_panic_text(default, &lean_str_to_string(msg));
+}
+
+/// `String.length`: the number of characters.
+pub fn lean_string_length(s : &LeanStr) -> Nat {
+  return Nat::Small(s.length);
+}
+
+/// `String.utf8ByteSize`: the number of bytes.
+pub fn lean_string_utf8_byte_size(s : &LeanStr) -> Nat {
+  return Nat::Small(s.size());
+}
+
+/// `String.push`: `s` with `c` at the end.
+pub fn lean_string_push(s : LeanStr, c : u32) -> LeanStr {
+  let (bytes, length) = s.into_parts();
+  let mut u = array_unique(bytes);
+  str_push_char(u.get_mut(), c);
+  return LeanStr {
+    bytes : array_of_unique(u), length : length + 1u64
+  };
+}
+
+/// `s ++ t`.
+pub fn lean_string_append(s : LeanStr, t : &LeanStr) -> LeanStr {
+  if t.size() == 0u64 {
+    return s;
+  }
+  let (bytes, length) = s.into_parts();
+  let mut u = array_unique(bytes);
+  let out = u.get_mut();
+  let mut i : u64 = 0u64;
+  while i < t.size() {
+    out.push(t.byte(i));
+    i = i + 1u64;
+  }
+  return LeanStr {
+    bytes : array_of_unique(u), length : length + t.length
+  };
+}
+
+/// `==` on two strings.
+pub fn lean_string_dec_eq(a : &LeanStr, b : &LeanStr) -> bool {
+  return lean_sarray_dec_eq(&a.bytes, &b.bytes);
+}
+
+/// `a < b`: the order of the characters, as in a dictionary. UTF-8 keeps the order of the
+/// characters, so this compares the bytes.
+pub fn lean_string_dec_lt(a : &LeanStr, b : &LeanStr) -> bool {
+  let mut i : u64 = 0u64;
+  while i < a.size() && i < b.size() {
+    if a.byte(i) != b.byte(i) {
+      return a.byte(i) < b.byte(i);
+    }
+    i = i + 1u64;
+  }
+  return a.size() < b.size();
+}
+
+/// `hash` of a string: Lean's hash of its bytes.
+pub fn lean_string_hash(s : &LeanStr) -> u64 {
+  return lean_byte_array_hash(&s.bytes);
+}
+
+/// `USize.repr`: the decimal text of `v`.
+pub fn lean_string_of_usize(v : u64) -> LeanStr {
+  return lean_str_of_string(&v.to_string());
+}
+
+/// `String.toUTF8` and `String.toByteArray`: the same bytes, as a `ByteArray`.
+pub fn lean_string_to_utf8(s : &LeanStr) -> CowArray<u8> {
+  return s.bytes.clone_ref();
+}
+
+/// `String.ofByteArray`: the string of bytes that Lean proved valid UTF-8. The bytes stay shared.
+/// Invalid bytes stop the program.
+pub fn lean_string_from_utf8_unchecked(b : CowArray<u8>) -> LeanStr {
+  if !lean_string_validate_utf8(&b) {
+    panic("LeanStr: bytes that Lean proved valid UTF-8 are not valid UTF-8");
+  }
+  let length = str_count_chars(&b);
+  return LeanStr {
+    bytes : b, length : length
+  };
+}
+
+/// The byte at `i` of `b`, or 0 past the end. A continuation byte is never 0.
+fn str_byte_or_zero(b : &CowArray<u8>, i : u64) -> u32 {
+  if i < b.len() {
+    return *b.get_ref(i) as u32;
+  }
+  return 0u32;
+}
+
+/// Whether `x` is a continuation byte `0b10xxxxxx`.
+fn str_is_continuation(x : u32) -> bool {
+  return (x & 192u32) == 128u32;
+}
+
+/// `ByteArray.validateUTF8`: whether the bytes are UTF-8 without an encoding that is longer than
+/// it needs, without a surrogate, and without a value above `0x10FFFF`.
+pub fn lean_string_validate_utf8(b : &CowArray<u8>) -> bool {
+  let mut i : u64 = 0u64;
+  while i < b.len() {
+    let b0 = *b.get_ref(i) as u32;
+    let b1 = str_byte_or_zero(b, i + 1u64);
+    let b2 = str_byte_or_zero(b, i + 2u64);
+    let b3 = str_byte_or_zero(b, i + 3u64);
+    if b0 < 128u32 {
+      i = i + 1u64;
+    } else if b0 >= 194u32 && b0 < 224u32 {
+      if !str_is_continuation(b1) {
+        return false;
+      }
+      i = i + 2u64;
+    } else if b0 >= 224u32 && b0 < 240u32 {
+      if !str_is_continuation(b1) || !str_is_continuation(b2) {
+        return false;
+      }
+      let c = ((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32);
+      if c < 2048u32 || (c >= 55296u32 && c < 57344u32) {
+        return false;
+      }
+      i = i + 3u64;
+    } else if b0 >= 240u32 && b0 < 245u32 {
+      if !str_is_continuation(b1) || !str_is_continuation(b2) || !str_is_continuation(b3) {
+        return false;
+      }
+      let c = ((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32);
+      if c < 65536u32 || c > 1114111u32 {
+        return false;
+      }
+      i = i + 4u64;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// `String.Pos.Raw.isValid`: whether `p` is the first byte of a character, or the end.
+pub fn lean_string_is_valid_pos(s : &LeanStr, p : &Nat) -> bool {
+  match str_pos(p) {
+    Option<u64>::Some(v) => {
+      return v == s.size() || str_starts_char(s, v);
+    },
+    Option<u64>::None() => {
+      return false;
+    }
+  }
+}
+
+/// `String.Pos.Raw.atEnd`: whether `p` is at the end of the string, or past it.
+pub fn lean_string_utf8_at_end(s : &LeanStr, p : &Nat) -> bool {
+  match str_pos(p) {
+    Option<u64>::Some(v) => {
+      return v >= s.size();
+    },
+    Option<u64>::None() => {
+      return true;
+    }
+  }
+}
+
+/// `String.Pos.Raw.get`: the character that starts at `p`, or `'A'` when no character starts
+/// there.
+pub fn lean_string_utf8_get(s : &LeanStr, p : &Nat) -> u32 {
+  match str_pos(p) {
+    Option<u64>::Some(v) => {
+      if str_starts_char(s, v) {
+        return str_decode(s, v);
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  return STR_DEFAULT_CHAR;
+}
+
+/// `String.Pos.get`: the character at `p`, which Lean proved valid and not at the end.
+pub fn lean_string_utf8_get_fast(s : &LeanStr, p : &Nat) -> u32 {
+  let v = str_proved_pos(s, p);
+  if v == s.size() {
+    panic("LeanStr: a position that Lean proved before the end is at the end");
+  }
+  return str_decode(s, v);
+}
+
+/// `String.Pos.Raw.next`: `p` plus the size of the character at `p`. At an invalid position it
+/// adds 1, the size of `'A'`.
+pub fn lean_string_utf8_next(s : &LeanStr, p : &Nat) -> Nat {
+  let c = lean_string_utf8_get(s, p);
+  return lean_nat_add(p, &Nat::Small(str_char_size(c)));
+}
+
+/// `String.Pos.next`: the position after the character at `p`, which Lean proved valid and not at
+/// the end.
+pub fn lean_string_utf8_next_fast(s : &LeanStr, p : &Nat) -> Nat {
+  let c = lean_string_utf8_get_fast(s, p);
+  return lean_nat_add(p, &Nat::Small(str_char_size(c)));
+}
+
+/// `String.Pos.Raw.prev`: the start of the character before byte `p`. It gives 0 at 0, and
+/// `p - 1` past the end.
+pub fn lean_string_utf8_prev(s : &LeanStr, p : &Nat) -> Nat {
+  match str_pos(p) {
+    Option<u64>::Some(v) => {
+      if v == 0u64 {
+        return Nat::Small(0u64);
+      }
+      if v > s.size() {
+        return Nat::Small(v - 1u64);
+      }
+      let mut i = v - 1u64;
+      while !str_is_first_byte(s.byte(i)) {
+        i = i - 1u64;
+      }
+      return Nat::Small(i);
+    },
+    Option<u64>::None() => {
+      return lean_nat_sub(p, &Nat::Small(1u64));
+    }
+  }
+}
+
+/// `String.Pos.Raw.set`: `s` with `c` in place of the character at `p`. When no character starts
+/// at `p`, it gives `s` unchanged.
+pub fn lean_string_utf8_set(s : LeanStr, p : &Nat, c : u32) -> LeanStr {
+  let mut at : u64 = 0u64;
+  match str_pos(p) {
+    Option<u64>::Some(v) => {
+      if !str_starts_char(&s, v) {
+        return s;
+      }
+      at = v;
+    },
+    Option<u64>::None() => {
+      return s;
+    }
+  }
+  let old_size = str_char_size(str_decode(&s, at));
+  let mut bytes = Vec<u8>::new();
+  str_push_char(&mut bytes, c);
+  let (buf, length) = s.into_parts();
+  let mut u = array_unique(buf);
+  let out = u.get_mut();
+  if bytes.len() as u64 == old_size {
+    // The new character has the size of the old one, so it goes in its place.
+    for k in 0..bytes.len() {
+      out.set((at as i32) + k, bytes[k]);
+    }
+  } else {
+    let mut changed = Vec<u8>::with_capacity(out.len() + bytes.len());
+    for i in 0..(at as i32) {
+      changed.push(out[i]);
+    }
+    for k in 0..bytes.len() {
+      changed.push(bytes[k]);
+    }
+    for i in ((at + old_size) as i32)..out.len() {
+      changed.push(out[i]);
+    }
+    *out = changed;
+  }
+  return LeanStr {
+    bytes : array_of_unique(u), length : length
+  };
+}
+
+/// `String.Pos.Raw.extract`: the text from `b` up to `e`. It is `""` when `b >= e`, or when no
+/// character starts at `b`. When no character starts at `e`, the text goes to the end.
+pub fn lean_string_utf8_extract(s : &LeanStr, b : &Nat, e : &Nat) -> LeanStr {
+  if !lean_nat_dec_lt(b, e) {
+    return lean_str_of_string(&String::new());
+  }
+  let mut from : u64 = 0u64;
+  match str_pos(b) {
+    Option<u64>::Some(v) => {
+      if !str_starts_char(s, v) {
+        return lean_str_of_string(&String::new());
+      }
+      from = v;
+    },
+    Option<u64>::None() => {
+      return lean_str_of_string(&String::new());
+    }
+  }
+  let mut to = s.size();
+  match str_pos(e) {
+    Option<u64>::Some(v) => {
+      if str_starts_char(s, v) {
+        to = v;
+      }
+    },
+    Option<u64>::None() => {}
+  }
+  return str_of_range(s, from, to);
+}
+
+/// `String.extract`: the text from `b` up to `e`, two positions that Lean proved valid. It is
+/// `""` when `e` is before `b`.
+pub fn lean_string_utf8_extract_fast(s : &LeanStr, b : &Nat, e : &Nat) -> LeanStr {
+  let from = str_proved_pos(s, b);
+  // `str_of_range` gives "" when `e` is before `b`.
+  return str_of_range(s, from, str_proved_pos(s, e));
+}
+
+/// `String.getUTF8Byte`: the byte at `i`, which Lean proved in range.
+pub fn lean_string_get_byte_fast(s : &LeanStr, i : &Nat) -> u8 {
+  return s.byte(array_proved_index(i));
+}
+
+/// `String.ugetUTF8Byte`: the byte at `i`, which Lean proved in range.
+pub fn lean_string_uget_byte_fast(s : &LeanStr, i : u64) -> u8 {
+  return s.byte(i);
+}
+
+/// `String.Internal.memcmpStr`: whether the `len` bytes of `a` from `a_start` are the `len` bytes
+/// of `b` from `b_start`. Lean proved both ranges in the strings.
+pub fn lean_string_memcmp(a : &LeanStr, b : &LeanStr, a_start : &Nat, b_start : &Nat, len : &Nat) -> bool {
+  let n = array_proved_index(len);
+  let x = array_proved_index(a_start);
+  let y = array_proved_index(b_start);
+  let mut k : u64 = 0u64;
+  while k < n {
+    if a.byte(x + k) != b.byte(y + k) {
+      return false;
+    }
+    k = k + 1u64;
+  }
+  return true;
+}
+
+/// `String.markLinear`. The mark changes no result, so this only makes `s` the only owner of its
+/// bytes, as Lean does.
+pub fn lean_string_mark_linear(s : LeanStr) -> LeanStr {
+  let (bytes, length) = s.into_parts();
+  return LeanStr {
+    bytes : lean_array_mark_linear(bytes), length : length
+  };
+}
+
+/// `String.propagateMark`. The mark changes no result.
+pub fn lean_string_propagate_mark(_src : &LeanStr, dst : LeanStr) -> LeanStr {
+  return dst;
+}

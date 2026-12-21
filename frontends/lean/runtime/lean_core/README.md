@@ -20,10 +20,14 @@ cannot hold `unsafe` code. The steps of #4505 write it.
 - `sarray.vx`: Lean's `ByteArray` and `FloatArray`, as a `CowArray<u8>` and a `CowArray<f64>`.
   `get!` and `set!` out of range print nothing, as in Lean. `lean_hash_bytes` is Lean's hash of
   bytes.
+- `string.vx`: Lean's `String`, as `LeanStr`: UTF-8 bytes in a `CowArray<u8>` and the number of
+  characters. A position counts bytes. At a position in the middle of a character, the functions
+  on `String.Pos.Raw` give Lean's answers. A function that takes a proved position stops the
+  program when the position is invalid.
 - `st.vx`: Lean's `ST.Ref` and `IO.Ref`, as a `LeanCell` in a `Shared`. `Ref.modify` takes the
   value out and puts it back, so it does not copy an array that nothing else shares.
 - `panic.vx`: Lean's `panic!`. It prints the message to standard error and gives the default
   value. The program goes on.
 
-Later steps add strings, IO and tasks.
+Later steps add IO and tasks.
 `frontends/lean/tests/runtime_runner.py` runs the tests in `../tests/`.

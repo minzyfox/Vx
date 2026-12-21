@@ -1,0 +1,67 @@
+//===- string_with_proved_positions.vx - Vx Lean frontend ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The functions of lean_core/string.vx that take a position or a range that Lean proved valid.
+// Lean's `String.Pos` and `String.Slice` code calls them. The string "aé€😀中文" has characters of
+// 1, 2, 3 and 4 bytes.
+// - `walk` goes from the start to the end with `get_fast` and `next_fast`.
+// - `ofByteArray` of `toUTF8` gives the same string, and shares its bytes.
+// - `set` on a string that shares its bytes with another string changes a copy. The other string
+//   keeps the old text. This test cannot see whether `set` with one owner copies the bytes.
+import core::ptr;
+import lean_core::array;
+import lean_core::nat;
+import lean_core::string;
+import std::string;
+import std::vec;
+
+fn n(v : u64) -> Nat {
+  return lean_uint64_to_nat(v);
+}
+
+fn lit(text : &String) -> LeanStr {
+  return lean_str_of_string(text);
+}
+
+fn text(s : &LeanStr) -> String {
+  return lean_str_to_string(s);
+}
+
+fn main() -> i32 {
+  let s = lit(&String::from_literal("aé€😀中文"));
+  let mut p = n(0u64);
+  print!("walk");
+  while !lean_string_utf8_at_end(&s, &p) {
+    print!(" {}", lean_string_utf8_get_fast(&s, &p));
+    p = lean_string_utf8_next_fast(&s, &p);
+  }
+  println!(" end {}", nat_repr(&p));
+
+  println!("extract [{}] [{}] [{}]", text(&lean_string_utf8_extract_fast(&s, &n(1u64), &n(10u64))), text(&lean_string_utf8_extract_fast(&s, &n(10u64), &n(1u64))), text(&lean_string_utf8_extract_fast(&s, &n(10u64), &n(16u64))));
+  println!("bytes {} {}", lean_string_get_byte_fast(&s, &n(1u64)), lean_string_uget_byte_fast(&s, 15u64));
+  let euro_emoji = lit(&String::from_literal("€😀"));
+  println!("memcmp {} {} {}", lean_string_memcmp(&s, &euro_emoji, &n(3u64), &n(0u64), &n(7u64)), lean_string_memcmp(&s, &euro_emoji, &n(0u64), &n(0u64), &n(3u64)), lean_string_memcmp(&s, &euro_emoji, &n(6u64), &n(3u64), &n(4u64)));
+
+  let again = lean_string_from_utf8_unchecked(lean_string_to_utf8(&s));
+  println!("ofByteArray {} {} length {}, same bytes: {}", text(&again), lean_string_dec_eq(&s, &again), nat_repr(&lean_string_length(&again)), eq(s.bytes().get_ref(0u64) as *const u8, again.bytes().get_ref(0u64) as *const u8));
+  drop(again);
+
+  let only = lean_string_utf8_set(s, &n(0u64), 98u32);
+  println!("set with one owner: {}", text(&only));
+  let other = only.clone();
+  let changed = lean_string_utf8_set(other, &n(0u64), 99u32);
+  println!("set with two owners: {} {}, same bytes: {}", text(&only), text(&changed), eq(only.bytes().get_ref(0u64) as *const u8, changed.bytes().get_ref(0u64) as *const u8));
+  return 0;
+}
+
+// EXPECT: walk 97 233 8364 128512 20013 25991 end 16
+// EXPECT: extract [é€😀] [] [中文]
+// EXPECT: bytes 195 135
+// EXPECT: memcmp true false true
+// EXPECT: ofByteArray aé€😀中文 true length 6, same bytes: true
+// EXPECT: set with one owner: bé€😀中文
+// EXPECT: set with two owners: bé€😀中文 cé€😀中文, same bytes: false
