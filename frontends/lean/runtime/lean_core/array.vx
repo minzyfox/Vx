@@ -83,11 +83,11 @@ impl<T> Clone for CowArray<T> {
 }
 
 /// The buffer of `a`, to change. It is a copy when other arrays share the buffer.
-fn array_unique<T : Clone>(a : CowArray<T>) -> Unique<Vec<T>> {
+pkg fn array_unique<T : Clone>(a : CowArray<T>) -> Unique<Vec<T>> {
   return a.into_buf().into_mut();
 }
 
-fn array_of_unique<T>(u : Unique<Vec<T>>) -> CowArray<T> {
+pkg fn array_of_unique<T>(u : Unique<Vec<T>>) -> CowArray<T> {
   return CowArray<T> {
     buf : SliceBuf<T>::from_unique(u)
   };
@@ -95,7 +95,7 @@ fn array_of_unique<T>(u : Unique<Vec<T>>) -> CowArray<T> {
 
 /// The value of a `Nat` index, or `None` when it does not fit in a `u64`. Such an index is out of
 /// range for every array.
-fn array_index(i : &Nat) -> Option<u64> {
+pkg fn array_index(i : &Nat) -> Option<u64> {
   match i {
     Nat::Small(v) => {
       return Option<u64>::Some(*v);
@@ -107,7 +107,7 @@ fn array_index(i : &Nat) -> Option<u64> {
 }
 
 /// The value of a `Nat` index that Lean proved in range. A `Big` index stops the program.
-fn array_proved_index(i : &Nat) -> u64 {
+pkg fn array_proved_index(i : &Nat) -> u64 {
   match array_index(i) {
     Option<u64>::Some(v) => {
       return v;
@@ -119,7 +119,7 @@ fn array_proved_index(i : &Nat) -> u64 {
 }
 
 /// Stop the program when `i` is not below `len`. For an index that Lean proved in range.
-fn array_check_index(i : u64, len : u64) -> void {
+pkg fn array_check_index(i : u64, len : u64) -> void {
   if i >= len {
     panic("CowArray: an index that Lean proved in range is out of range");
   }
